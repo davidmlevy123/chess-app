@@ -1,0 +1,101 @@
+# Speed benchmark: the fork point, this fork's faster-app branch and upstream's main,
+# each served the way its own launcher serves it and driven in Chrome (under xvfb).
+# The review data and recorded chess.com responses are encrypted with DATA_KEY;
+# so are the results.
+name: Benchmark
+
+on:
+  push:
+    branches: [bench]
+    paths: ['bench/**', '.github/workflows/bench.yml']
+  workflow_dispatch:
+
+env:
+  BASE_SHA: 44c9933
+  FORK_SHA: d8c5627
+  UPSTREAM_SHA: 122aa8d
+  UPSTREAM_REPO: https://github.com/Yehuda-Levy923/chess-app.git
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Decrypt the data
+        env:
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+        run: |
+          test -n "$DATA_KEY" || { echo "::error::DATA_KEY secret is not set"; exit 1; }
+          export DATA_KEY="$(printf %s "$DATA_KEY" | tr -d '\r\n')"
+          mkdir -p "$RUNNER_TEMP/data"
+          cat bench/payload.part* | openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:DATA_KEY | tar xz -C "$RUNNER_TEMP/data"
+
+      - name: Set up the three versions
+        run: |
+          B="$RUNNER_TEMP/b"
+          mkdir -p "$B/profiles" "$B/shots"
+          echo "BENCH_ROOT=$B" >> "$GITHUB_ENV"
+          git fetch -q "$UPSTREAM_REPO" main
+          git worktree add -q --detach "$B/base" "$BASE_SHA"
+          git worktree add -q --detach "$B/fork" "$FORK_SHA"
+          git worktree add -q --detach "$B/upstream" "$UPSTREAM_SHA"
+          # All three share one lockfile, so one install serves them.
+          (cd "$B/base" && npm ci --no-audit --no-fund)
+          for v in fork upstream; do ln -s "$B/base/node_modules" "$B/$v/node_modules"; done
+          for v in base fork upstream; do cp -r "$RUNNER_TEMP/data/ci-reviews" "$B/$v/ci-reviews"; done
+          cp "$RUNNER_TEMP/data/chesscom.har" "$B/"
+          (cd "$B/base" && node scripts/copy-stockfish.mjs)
+          (cd "$B/fork" && /usr/bin/time -f 'fork build %e s' npm run build:fast) 2>&1 | tail -3
+          (cd "$B/upstream" && /usr/bin/time -f 'upstream build %e s' sh -c 'node scripts/copy-stockfish.mjs && node node_modules/vite/bin/vite.js build') 2>&1 | tail -3
+          (cd bench && npm init -y >/dev/null && npm i --no-audit --no-fund playwright-core@1)
+          nproc; free -m
+
+      - name: Benchmark
+        env:
+          NODE_PATH: ${{ github.workspace }}/bench/node_modules
+        run: |
+          order=(base fork upstream)
+          : > results.ndjson
+          for round in 1 2; do
+            for i in 0 1 2; do
+              v=${order[$(( (i + ${{ matrix.job }} + round) % 3 ))]}
+              t="${{ matrix.job }}${round}"
+              echo "::group::$v trial $t"
+              if xvfb-run -a -s '-screen 0 1600x1000x24' timeout 1500 node bench/scripts/bench.cjs "$v" "$t" > "run-$v-$t.log" 2>&1; then
+                grep '^RESULT ' "run-$v-$t.log" | sed 's/^RESULT //' >> results.ndjson
+              else
+                echo "::warning::$v trial $t failed"
+              fi
+              tail -3 "run-$v-$t.log"
+              echo "::endgroup::"
+            done
+          done
+          wc -l results.ndjson
+
+      - name: Encrypt the results
+        if: always()
+        env:
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+        run: |
+          export DATA_KEY="$(printf %s "$DATA_KEY" | tr -d '\r\n')"
+          tar czf results.tgz --ignore-failed-read results.ndjson run-*.log -C "$BENCH_ROOT" shots
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in results.tgz -out results-${{ matrix.job }}.tgz.enc -pass env:DATA_KEY
+          rm -f results.tgz results.ndjson run-*.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.job }}
+          path: results-${{ matrix.job }}.tgz.enc
